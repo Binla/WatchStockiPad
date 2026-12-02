@@ -1,7 +1,9 @@
 """
 將 d:/Claude_AI/WatchStock 的最新看盤資料與前端打包成 iPad 離線版 (www/)，
-移除 Fubon 即時連線與本機 Python 伺服器輪詢，內嵌圖表核心與公司資料快取。
+移除 Fubon 即時連線與本機 Python 伺服器輪詢，內嵌圖表核心、公司資料快取，
+並整合純 JS 全市場掃描引擎 (ipad_scanner.js) 讓 iPad 可獨立抓資料與重算 7 大策略。
 """
+import ast
 import json
 import os
 import re
@@ -83,7 +85,7 @@ body {
 """
 
 IPAD_JS = """
-// ---------- iPad Offline Mode Helpers ----------
+// ---------- iPad Standalone Mode & Self-Scan Helpers ----------
 function toggleSidebar() {
   const side = document.getElementById('side');
   const backdrop = document.getElementById('side-backdrop');
@@ -98,10 +100,107 @@ function closeSidebar() {
   if (side) side.classList.remove('open');
   if (backdrop) backdrop.classList.remove('open');
 }
+
+async function runIpadScan(sector = null) {
+  if (typeof IpadScanner === 'undefined') {
+    showToast('❌ 找不到 iPad 掃描引擎 (ipad_scanner.js)', 'error', 4000);
+    return;
+  }
+  const btnAll = document.getElementById('btn-all-update');
+  const btnSec = document.getElementById('btn-sec-update');
+  const msgEl = document.getElementById('update-msg');
+  const pill = document.getElementById('srv-status');
+
+  if (btnAll) btnAll.disabled = true;
+  if (btnSec) btnSec.disabled = true;
+  if (pill) {
+    pill.className = 'pill pill-busy';
+    pill.innerHTML = '<span class="spin">🔄</span> 抓資料計算中...';
+  }
+
+  const targetDesc = sector ? `族群【${sector}】` : '全股票池';
+  if (msgEl) msgEl.textContent = `正在透過網路抓取 ${targetDesc}...`;
+  showToast(`開始在 iPad 直接抓取 ${targetDesc} 並重算 7 大策略...`, 'info', 4000);
+
+  try {
+    const result = await IpadScanner.runScan(
+      sector,
+      D,
+      IPAD_SECTORS,
+      IPAD_STRATEGY_CONFIG,
+      (done, total, item) => {
+        if (pill) pill.innerHTML = `<span class="spin">🔄</span> ${done}/${total}`;
+        if (msgEl) msgEl.textContent = `更新中: ${item.sid} ${item.name} (${done}/${total})`;
+      }
+    );
+    if (!result || !result.data || !result.data.length) {
+      throw new Error('未能取得足夠的歷史 K 線資料，請檢查網路連線');
+    }
+    applyNewData(result.data, result.mkt, result.time);
+    showToast(`✅ ${targetDesc} 已更新完成！共 ${result.data.length} 檔 (${result.time})`, 'success', 5000);
+    if (msgEl) msgEl.textContent = `最後更新: ${result.time}`;
+  } catch (err) {
+    console.error('iPad scan error:', err);
+    showToast(`❌ 更新失敗: ${err.message}`, 'error', 5000);
+    if (msgEl) msgEl.textContent = `更新失敗: ${err.message}`;
+  } finally {
+    if (btnAll) btnAll.disabled = false;
+    if (btnSec) btnSec.disabled = false;
+    if (pill) {
+      pill.className = 'pill pill-online';
+      pill.textContent = '📱 iPad 獨立版';
+    }
+  }
+}
+
+(async function restoreIpadCacheOnBoot() {
+  try {
+    if (typeof IpadScanner === 'undefined') return;
+    const saved = await IpadScanner.restoreSavedScan();
+    if (saved && Array.isArray(saved.data) && saved.data.length) {
+      const embeddedDate = D.length ? Math.max(...D.map(s => s.asof || '')) : '';
+      const savedDate = Math.max(...saved.data.map(s => s.asof || ''));
+      if (savedDate >= embeddedDate && saved.time) {
+        applyNewData(saved.data, saved.mkt, saved.time);
+        const msgEl = document.getElementById('update-msg');
+        if (msgEl) msgEl.textContent = `已載入本機更新: ${saved.time}`;
+      }
+    }
+  } catch (e) {}
+})();
 """
 
 
-def transform_html(html: str, stock_info: dict) -> str:
+def extract_sectors_and_config():
+    wstock_path = os.path.join(SRC_DIR, "wstock.py")
+    with open(wstock_path, "r", encoding="utf-8") as f:
+        code = f.read()
+
+    m = re.search(r"^SECTORS\s*=\s*(\{.*?\n\})", code, re.MULTILINE | re.DOTALL)
+    if not m:
+        raise RuntimeError("無法從 wstock.py 解析 SECTORS")
+    sectors = ast.literal_eval(m.group(1))
+
+    cfg_path = os.path.join(SRC_DIR, "strategy_config.json")
+    cfg = {
+        "signal_mode": "reverse",
+        "rev_buy_trigger": "intraday",
+        "rev_lo_days": 10,
+        "rev_hi_days": 20,
+        "no_buy_limit_down": True,
+        "no_sell_limit_up": True,
+        "ma_exit_enabled": True,
+        "ma_exit_period": 10,
+        "vote_buy_score": 4,
+        "vote_sell_score": 2,
+    }
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    return sectors, cfg
+
+
+def transform_html(html: str, stock_info: dict, sectors: dict, cfg: dict) -> str:
     # 1. Viewport & Apple Web App meta tags
     old_meta = '<meta name="viewport" content="width=device-width,initial-scale=1">'
     new_meta = (
@@ -115,10 +214,10 @@ def transform_html(html: str, stock_info: dict) -> str:
     else:
         html = html.replace("<head>", "<head>\n" + new_meta, 1)
 
-    # 2. Local scripts instead of remote CDNs (fully offline capable)
+    # 2. Local scripts + ipad_scanner.js
     html = html.replace(
         '<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>',
-        '<script src="./lightweight-charts.js"></script>',
+        '<script src="./lightweight-charts.js"></script>\n<script src="./ipad_scanner.js"></script>',
     )
     html = html.replace(
         '<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js" onerror="this.onerror=null;this.src=\'html2canvas.min.js\'"></script>',
@@ -135,7 +234,7 @@ def transform_html(html: str, stock_info: dict) -> str:
         1,
     )
 
-    # 4. Update #topbar: add sidebar toggle button, replace server/Fubon pills with iPad badge, hide desktop-only buttons
+    # 4. Update #topbar: add sidebar toggle button, replace server/Fubon pills with iPad badge, keep update buttons!
     html = html.replace(
         '<div class="brand-badge"',
         '<button id="btn-toggle-side" class="btn" onclick="toggleSidebar()">☰ 選股清單</button>\n      <div class="brand-badge"',
@@ -143,43 +242,50 @@ def transform_html(html: str, stock_info: dict) -> str:
     )
     html = html.replace(
         '<span id="srv-status" class="pill pill-offline">⚪ 伺服器偵測中</span>',
-        '<span id="srv-status" class="pill pill-online" title="iPad 獨立離線版 (無需 Fubon 即時連線)">📱 iPad 離線版</span>',
+        '<span id="srv-status" class="pill pill-online" title="iPad 獨立版 (可自行聯網重算全市場)">📱 iPad 獨立版</span>',
     )
     html = html.replace(
         '<span id="fubon-status" class="pill pill-offline" title="富邦統一即時連線 (Port 8765)">⚪ 富邦連線中...</span>',
         '',
     )
-    # Hide auto-refresh, config, update-sector, update-all buttons (require local Python server)
+    # Remove desktop-only auto-refresh & python code editor modal button
     html = re.sub(
         r'<label[^>]*>\s*<input type="checkbox" id="auto-refresh-toggle">.*?</label>',
         '',
         html,
         flags=re.DOTALL,
     )
-    for btn_id in ["btn-strategy-config", "btn-sec-update", "btn-all-update"]:
-        html = re.sub(
-            rf'<button id="{btn_id}"[^>]*>.*?</button>',
-            '',
-            html,
-            flags=re.DOTALL,
-        )
-    for line_old, line_new in [
-        ("document.getElementById('btn-sec-update').onclick=", "const _bSec=document.getElementById('btn-sec-update');if(_bSec)_bSec.onclick="),
-        ("document.getElementById('btn-all-update').onclick=", "const _bAll=document.getElementById('btn-all-update');if(_bAll)_bAll.onclick="),
-        ("document.getElementById('auto-refresh-toggle').onchange=", "const _aRef=document.getElementById('auto-refresh-toggle');if(_aRef)_aRef.onchange="),
-    ]:
-        html = html.replace(line_old, line_new)
+    html = re.sub(
+        r'<button id="btn-strategy-config"[^>]*>.*?</button>',
+        '',
+        html,
+        flags=re.DOTALL,
+    )
 
-    # 5. Inject offline stock info cache & iPad JS helpers right after `let D=...;`
-    offline_info_js = (
-        "const OFFLINE_STOCK_INFO = "
-        + json.dumps(stock_info, ensure_ascii=False)
-        + ";\n"
+    # Wire btn-sec-update & btn-all-update to runIpadScan()
+    html = html.replace(
+        "document.getElementById('btn-sec-update').onclick=()=>triggerServerUpdate(sel.value||null);",
+        "const _bSec=document.getElementById('btn-sec-update');if(_bSec)_bSec.onclick=()=>runIpadScan(sel.value&&sel.value!=='__WATCH__'?sel.value:null);",
+    )
+    html = html.replace(
+        "document.getElementById('btn-all-update').onclick=()=>triggerServerUpdate(null);",
+        "const _bAll=document.getElementById('btn-all-update');if(_bAll)_bAll.onclick=()=>runIpadScan(null);",
+    )
+    html = html.replace(
+        "document.getElementById('auto-refresh-toggle').onchange=",
+        "const _aRef=document.getElementById('auto-refresh-toggle');if(_aRef)_aRef.onchange=",
+    )
+
+    # 5. Inject offline stock info, sectors, strategy config & iPad JS helpers
+    extra_js = (
+        "const OFFLINE_STOCK_INFO = " + json.dumps(stock_info, ensure_ascii=False) + ";\n"
+        + "const IPAD_SECTORS = " + json.dumps(sectors, ensure_ascii=False) + ";\n"
+        + "const IPAD_STRATEGY_CONFIG = " + json.dumps(cfg, ensure_ascii=False) + ";\n"
         + IPAD_JS
     )
     html = html.replace(
         "const pct=v=>(v>0?'+':'')+v+'%';",
-        offline_info_js + "\nconst pct=v=>(v>0?'+':'')+v+'%';",
+        extra_js + "\nconst pct=v=>(v>0?'+':'')+v+'%';",
         1,
     )
 
@@ -206,7 +312,7 @@ def transform_html(html: str, stock_info: dict) -> str:
     )
     html = html.replace(
         "async function checkServer(){",
-        "async function checkServer(){\n  isServerOnline = false;\n  return false; // iPad 離線版不輪詢本機伺服器",
+        "async function checkServer(){\n  isServerOnline = false;\n  return false; // iPad 獨立版不輪詢本機伺服器",
         1,
     )
     html = html.replace("setInterval(checkServer, 3000);", "// checkServer interval disabled for iPad", 1)
@@ -219,7 +325,7 @@ def transform_html(html: str, stock_info: dict) -> str:
         flags=re.DOTALL,
     )
 
-    # 10. Make loadWatchList / saveWatchList pure localStorage (no 127.0.0.1 fetch)
+    # 10. Make loadWatchList / saveWatchList pure localStorage
     html = re.sub(
         r"async function loadWatchList\(\)\{.*?updateWatchUI\(\);\s*\}",
         """async function loadWatchList(){
@@ -299,8 +405,6 @@ def main():
         if os.path.exists(src_path):
             shutil.copy2(src_path, os.path.join(WWW_DIR, fname))
             print(f"[OK] Copied {fname}")
-        else:
-            print(f"[WARN] Missing optional asset: {fname}")
 
     stock_info = {}
     info_path = os.path.join(SRC_DIR, "stock_info_cache.json")
@@ -309,10 +413,13 @@ def main():
             stock_info = json.load(f)
         print(f"[OK] Loaded stock_info_cache.json ({len(stock_info)} entries)")
 
+    sectors, cfg = extract_sectors_and_config()
+    print(f"[OK] Extracted {len(sectors)} sectors & strategy_config")
+
     with open(src_html, "r", encoding="utf-8") as f:
         raw_html = f.read()
 
-    ipad_html = transform_html(raw_html, stock_info)
+    ipad_html = transform_html(raw_html, stock_info, sectors, cfg)
     dst_html = os.path.join(WWW_DIR, "index.html")
     with open(dst_html, "w", encoding="utf-8") as f:
         f.write(ipad_html)
