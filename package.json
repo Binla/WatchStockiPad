@@ -1,0 +1,17 @@
+{
+  "name": "watchstock-ipad",
+  "version": "1.0.0",
+  "description": "WatchStock AI 台股智慧選股看盤 (iPad 離線版，無需 Fubon 即時連線)",
+  "private": true,
+  "scripts": {
+    "sync:data": "python sync_from_watchstock.py",
+    "cap:sync": "npx cap sync ios"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/ios": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

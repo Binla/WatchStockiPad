@@ -1,0 +1,7 @@
+node_modules/
+ios/
+build/
+ipa_out/
+*.ipa
+.DS_Store
+__pycache__/
